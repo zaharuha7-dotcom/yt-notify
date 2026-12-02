@@ -1,0 +1,115 @@
+name: Check YouTube
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: check-youtube
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check channel and notify
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+          CHATS = [c.strip() for c in os.environ.get("CHAT_ID", "").split(",") if c.strip()]
+          CHANNEL = os.environ.get("CHANNEL_ID", "").strip() or "UCwipTluVS2mjuhPtx2WU7eQ"
+          STATE = "state.json"
+          NS = {"a": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+
+          if not TOKEN or not CHATS:
+              sys.exit("Не заданы секреты BOT_TOKEN и CHAT_ID (Settings - Secrets and variables - Actions)")
+
+
+          def fetch():
+              url = "https://www.youtube.com/feeds/videos.xml?channel_id=" + CHANNEL
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              root = ET.fromstring(urllib.request.urlopen(req, timeout=20).read())
+              videos = []
+              for e in root.findall("a:entry", NS):
+                  vid = e.findtext("yt:videoId", namespaces=NS)
+                  if vid:
+                      videos.append((vid, e.findtext("a:title", default="", namespaces=NS)))
+              return root.findtext("a:author/a:name", default="?", namespaces=NS), videos
+
+
+          def send(chat, text):
+              data = json.dumps({"chat_id": chat, "text": text}).encode()
+              req = urllib.request.Request(
+                  "https://api.telegram.org/bot" + TOKEN + "/sendMessage",
+                  data=data,
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  urllib.request.urlopen(req, timeout=20)
+                  return True
+              except Exception as e:
+                  print("Не удалось отправить в чат", chat, "-", e)
+                  return False
+
+
+          try:
+              name, videos = fetch()
+          except Exception as e:
+              print("Не удалось прочитать ленту YouTube, попробую в следующий раз:", e)
+              sys.exit(0)
+
+          print("Канал:", name, "| видео в ленте:", len(videos))
+          if not videos:
+              sys.exit(0)
+
+          try:
+              with open(STATE, encoding="utf-8") as f:
+                  seen = json.load(f)["seen"]
+          except Exception:
+              seen = None
+
+          failed = False
+          if seen is None:
+              # Первый запуск: запоминаем текущие видео и шлём проверочное сообщение.
+              vid, title = videos[0]
+              text = "✅ Бот запущен и следит за каналом «%s».\nПоследнее видео сейчас: %s\nhttps://www.youtube.com/watch?v=%s" % (name, title, vid)
+              if not any([send(c, text) for c in CHATS]):
+                  sys.exit(1)
+              seen = [v for v, _ in videos]
+          else:
+              new = [(v, t) for v, t in videos if v not in seen]
+              for vid, title in reversed(new):
+                  text = "🎬 Новое видео у Димы Масленникова!\n\n%s\nhttps://www.youtube.com/watch?v=%s" % (title, vid)
+                  if any([send(c, text) for c in CHATS]):
+                      seen.insert(0, vid)
+                  else:
+                      failed = True
+                      break
+
+          with open(STATE, "w", encoding="utf-8") as f:
+              json.dump({"seen": seen[:200]}, f, ensure_ascii=False)
+
+          sys.exit(1 if failed else 0)
+          PY
+
+      - name: Save state
+        if: always()
+        run: |
+          [ -f state.json ] || exit 0
+          git config user.name "github-actions"
+          git config user.email "github-actions[bot]@users.noreply.github.com"git add state.json
+          git diff --cached --quiet || (git commit -m "update state" && git push)
